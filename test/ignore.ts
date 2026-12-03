@@ -1,8 +1,9 @@
 // Ignore option test
 // Show that glob ignores results matching pattern on ignore option
 
-import { sep } from 'path'
-import { assert, cleanup, test } from 'ubqtest'
+import { readdirSync } from 'fs'
+import { join, sep } from 'path'
+import { assert, cleanup, test, testdir } from 'ubqtest'
 import './00-setup.js'
 import { fileURLToPath } from 'url'
 import type { GlobOptions } from '../dist/esm/index.js'
@@ -385,6 +386,32 @@ test('an ignore pattern of only the cwd', async () => {
   assert.deepEqual(glob.globSync(['.', '*'], { cwd, ignore: './c' }), [
     '.',
   ])
+})
+
+test('a negated ignore re-includes children without reading excluded dirs', async () => {
+  const cwd = testdir({
+    keep: { 'file.txt': '' },
+    skip: { deep: { 'file.txt': '' } },
+  })
+  const readdirs: string[] = []
+  const fs = {
+    readdirSync: (path: string, options: { withFileTypes: true }) => {
+      readdirs.push(path)
+      return readdirSync(path, options)
+    },
+  }
+  const ignore = ['**', '!keep/**']
+  assert.deepEqual(glob.globSync('**', { cwd, ignore, nodir: true, fs }), [
+    'keep/file.txt',
+  ])
+  assert.deepEqual(await glob('**', { cwd, ignore, nodir: true }), [
+    'keep/file.txt',
+  ])
+  assert(readdirs.includes(join(cwd, 'keep')), 'kept dir was read')
+  assert(
+    !readdirs.includes(join(cwd, 'skip')),
+    'excluded dir was not read',
+  )
 })
 
 // these must run at the same time

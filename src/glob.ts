@@ -108,6 +108,12 @@ export interface GlobOptions {
    * children within a directory, as well as the entry itself, append `'/**'`
    * to the ignore pattern.
    *
+   * Ignore patterns are evaluated in the order they are written, and the
+   * last matching pattern determines whether a path is ignored. A pattern
+   * that starts with `!` re-includes a path excluded by an earlier pattern.
+   * This can re-include children of an ignored directory, while the walk
+   * still avoids reading subtrees that no negated pattern could match.
+   *
    * **Note** `ignore` patterns are _always_ in `dot:true` mode, regardless of
    * any other settings.
    *

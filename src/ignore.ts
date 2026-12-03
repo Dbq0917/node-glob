@@ -1,6 +1,8 @@
 // give it a pattern, and it'll be able to tell you if
 // a given path should be ignored.
 // Ignoring a path ignores its children if the pattern ends in /**
+// Patterns are evaluated in the order they are written, and the last
+// matching pattern decides. A leading ! re-includes a path.
 // Ignores are always parsed in dot:true mode
 
 import type { MinimatchOptions } from 'minimatch'
@@ -13,6 +15,16 @@ export interface IgnoreLike {
   ignored?: (p: Path) => boolean
   childrenIgnored?: (p: Path) => boolean
   add?: (ignore: string) => void
+}
+
+/**
+ * A single ignore pattern, in the order it was written.
+ */
+interface IgnoreRule {
+  matcher: Minimatch
+  negated: boolean
+  children: boolean
+  absolute: boolean
 }
 
 const defaultPlatform: NodeJS.Platform =
@@ -28,6 +40,12 @@ const defaultPlatform: NodeJS.Platform =
  * Class used to process ignored patterns
  */
 export class Ignore implements IgnoreLike {
+  /**
+   * The patterns in the order they were written. A later match
+   * replaces an earlier one, so a negated pattern can re-include a
+   * path that an earlier pattern ignored.
+   */
+  rules: IgnoreRule[]
   relative: Minimatch[]
   relativeChildren: Minimatch[]
   absolute: Minimatch[]
@@ -62,6 +80,7 @@ export class Ignore implements IgnoreLike {
     }: GlobWalkerOpts,
     cwd?: Path,
   ) {
+    this.rules = []
     this.relative = []
     this.absolute = []
     this.relativeChildren = []
@@ -104,7 +123,21 @@ export class Ignore implements IgnoreLike {
     // for absolute-ness.
     // Yet another way, Minimatch could take an array of glob strings, and
     // a cwd option, and do the right thing.
-    const mm = new Minimatch(ign, this.mmopts)
+    // A leading `!` negates the rule, so it re-includes a path that an
+    // earlier rule excluded. Leave `!(...)` alone, so that it is still
+    // parsed as a negative extglob rather than a negated rule.
+    let negateOffset = 0
+    while (
+      ign.charAt(negateOffset) === '!' &&
+      ign.charAt(negateOffset + 1) !== '('
+    ) {
+      negateOffset++
+    }
+    const negated = !!(negateOffset % 2)
+    const mm = new Minimatch(
+      negateOffset ? ign.slice(negateOffset) : ign,
+      this.mmopts,
+    )
     for (let i = 0; i < mm.set.length; i++) {
       const parsed = mm.set[i]
       const globParts = mm.globParts[i]
@@ -132,6 +165,8 @@ export class Ignore implements IgnoreLike {
       const m = new Minimatch(glob, this.mmopts)
       const children = globParts[globParts.length - 1] === '**'
       const absolute = p.isAbsolute()
+      const rule: IgnoreRule = { matcher: m, negated, children, absolute }
+      this.rules.push(rule)
       if (absolute) this.absolute.push(m)
       else this.relative.push(m)
       if (children) {
@@ -158,35 +193,82 @@ export class Ignore implements IgnoreLike {
    * path. Only used if there are absolute patterns.
    */
   ignoredPath(relative: string, fullpath: string): boolean {
-    if (this.relative.length) {
-      relative ||= '.'
-      const relatives = `${relative}/`
-      for (const m of this.relative) {
-        if (m.match(relative) || m.match(relatives)) return true
+    let ignored = false
+    for (const rule of this.rules) {
+      if (this.#matches(rule, relative, fullpath)) {
+        ignored = !rule.negated
       }
     }
-    if (this.absolute.length) {
-      const fullpaths = `${fullpath}/`
-      for (const m of this.absolute) {
-        if (m.match(fullpath) || m.match(fullpaths)) return true
+    return ignored
+  }
+
+  childrenIgnored(p: Path): boolean {
+    const relative = p.relative()
+    const fullpath = p.fullpath()
+    // Work backwards, so a later negated pattern stops a read before
+    // an earlier pattern that would have ignored the whole subtree.
+    // A positive pattern can only prove that the whole subtree is
+    // ignored if it ends in `**` and matches the directory. Otherwise,
+    // keep looking at earlier patterns.
+    for (let i = this.rules.length - 1; i >= 0; i--) {
+      const rule = this.rules[i] as IgnoreRule
+      if (rule.negated) {
+        if (this.#mayMatchDescendant(rule, relative, fullpath))
+          return false
+      } else if (
+        rule.children &&
+        this.#matchesChildren(rule, relative, fullpath)
+      ) {
+        return true
       }
     }
     return false
   }
 
-  childrenIgnored(p: Path): boolean {
-    if (this.relativeChildren.length) {
-      const relative = `${p.relative() || '.'}/`
-      for (const m of this.relativeChildren) {
-        if (m.match(relative)) return true
-      }
+  #matches(rule: IgnoreRule, relative: string, fullpath: string): boolean {
+    if (rule.absolute) {
+      return (
+        rule.matcher.match(fullpath) || rule.matcher.match(`${fullpath}/`)
+      )
     }
-    if (this.absoluteChildren.length) {
-      const fullpath = `${p.fullpath()}/`
-      for (const m of this.absoluteChildren) {
-        if (m.match(fullpath)) return true
-      }
+    const rel = relative || '.'
+    return rule.matcher.match(rel) || rule.matcher.match(`${rel}/`)
+  }
+
+  #matchesChildren(
+    rule: IgnoreRule,
+    relative: string,
+    fullpath: string,
+  ): boolean {
+    return rule.absolute ?
+        rule.matcher.match(`${fullpath}/`)
+      : rule.matcher.match(`${relative || '.'}/`)
+  }
+
+  // True if a negated rule could match a path inside the directory, so
+  // the walk can not skip the directory. A rule that only matches the
+  // directory itself does not need a read of its children.
+  #mayMatchDescendant(
+    rule: IgnoreRule,
+    relative: string,
+    fullpath: string,
+  ): boolean {
+    if (rule.absolute) {
+      return this.#mayMatchBelow(rule, fullpath)
     }
-    return false
+    // The cwd has no relative path portions, but every relative
+    // pattern could match something below it.
+    if (!relative) return true
+    return this.#mayMatchBelow(rule, relative)
+  }
+
+  #mayMatchBelow(rule: IgnoreRule, path: string): boolean {
+    const m = rule.matcher
+    if (!rule.children) {
+      // A partial match with no complete match means that the pattern
+      // has portions left, so it can match a path below this one.
+      return m.match(path, true) && !m.match(path) && !m.match(`${path}/`)
+    }
+    return m.match(path, true) || m.match(`${path}/`, true)
   }
 }

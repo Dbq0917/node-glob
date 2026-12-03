@@ -61,6 +61,24 @@ test('posix, without cwd or root, rooted at /', () => {
   assert.equal(ign.ignored(cwd.resolve('/a')), false)
 })
 
+test('negated absolute ignores re-include children', () => {
+  const cwd = new PathScurryPosix('/p').cwd
+  const ign = new Ignore(
+    ['/skip/**', '!/skip/keep/**', '!/skip/keep/file'],
+    { platform: 'linux' },
+    cwd,
+  )
+  const ignored = (p: string) => ign.ignored(cwd.resolve(p))
+  const childrenIgnored = (p: string) =>
+    ign.childrenIgnored(cwd.resolve(p))
+  assert.equal(ignored('/skip/other'), true)
+  assert.equal(ignored('/skip/keep/file'), false)
+  assert.equal(ignored('/skip/keep/other'), false)
+  assert.equal(childrenIgnored('/skip'), false)
+  assert.equal(childrenIgnored('/skip/keep'), false)
+  assert.equal(childrenIgnored('/skip/other'), true)
+})
+
 test('walk with the root option', async () => {
   const cwd = testdir({
     r: { x: { a: '' }, y: { a: '' } },

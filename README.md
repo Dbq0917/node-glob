@@ -438,6 +438,12 @@ share the previously loaded cache.
   as the entry itself, append `'/**'` to the ignore pattern.
   Ignore patterns that start with `/` start at the same place as
   other patterns that start with `/` (see the `root` option).
+  Ignore patterns are evaluated in the order they are written, and
+  the last matching pattern determines whether a path is ignored.
+  A pattern that starts with `!` re-includes a path excluded by an
+  earlier pattern. This can re-include children of an ignored
+  directory, while the walk still avoids reading subtrees that no
+  negated pattern could match.
 
   If an object is provided that has `ignored(path)` and/or
   `childrenIgnored(path)` methods, then these methods will be
