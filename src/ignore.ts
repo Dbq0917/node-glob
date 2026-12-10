@@ -34,6 +34,13 @@ export class Ignore implements IgnoreLike {
   absoluteChildren: Minimatch[]
   platform: NodeJS.Platform
   mmopts: MinimatchOptions
+  // Every matcher, in the order that its pattern was added. A path
+  // is ignored if the last matcher that it matches is not negated,
+  // so a `!` pattern re-includes what an earlier pattern ignored.
+  #matchers: { m: Minimatch; negate: boolean; absolute: boolean }[] = []
+  // The negated matchers. If a negation can match a path below a
+  // directory, then the children of the directory are not ignored.
+  #negations: { m: Minimatch; absolute: boolean }[] = []
   /**
    * The escaped glob for the directory that a pattern starting with
    * `/` is rooted at, with no trailing `/`.
@@ -80,7 +87,6 @@ export class Ignore implements IgnoreLike {
       optimizationLevel: 2,
       platform,
       nocomment: true,
-      nonegate: true,
       windowsPathsNoEscape,
     }
     const fullRoot = cwd?.resolve(root ?? '/').fullpath() ?? '/'
@@ -110,6 +116,7 @@ export class Ignore implements IgnoreLike {
     // Yet another way, Minimatch could take an array of glob strings, and
     // a cwd option, and do the right thing.
     const mm = new Minimatch(ign, this.mmopts)
+    const negate = mm.negate
     for (let i = 0; i < mm.set.length; i++) {
       const parsed = mm.set[i]
       const globParts = mm.globParts[i]
@@ -144,7 +151,10 @@ export class Ignore implements IgnoreLike {
       const absolute = p.isAbsolute()
       if (absolute) this.absolute.push(m)
       else this.relative.push(m)
-      if (children) {
+      this.#matchers.push({ m, negate, absolute })
+      if (negate) {
+        this.#negations.push({ m, absolute })
+      } else if (children) {
         if (absolute) this.absoluteChildren.push(m)
         else this.relativeChildren.push(m)
       }
@@ -168,35 +178,50 @@ export class Ignore implements IgnoreLike {
    * path. Only used if there are absolute patterns.
    */
   ignoredPath(relative: string, fullpath: string): boolean {
-    if (this.relative.length) {
-      relative ||= '.'
-      const relatives = `${relative}/`
-      for (const m of this.relative) {
-        if (m.match(relative) || m.match(relatives)) return true
-      }
+    const rel = relative || '.'
+    const relatives = `${rel}/`
+    const fullpaths = `${fullpath}/`
+    let ignored = false
+    for (const { m, negate, absolute } of this.#matchers) {
+      const match =
+        absolute ?
+          m.match(fullpath) || m.match(fullpaths)
+        : m.match(rel) || m.match(relatives)
+      if (match) ignored = !negate
     }
-    if (this.absolute.length) {
-      const fullpaths = `${fullpath}/`
-      for (const m of this.absolute) {
-        if (m.match(fullpath) || m.match(fullpaths)) return true
-      }
-    }
-    return false
+    return ignored
   }
 
   childrenIgnored(p: Path): boolean {
+    let ignored = false
     if (this.relativeChildren.length) {
       const relative = `${p.relative() || '.'}/`
       for (const m of this.relativeChildren) {
-        if (m.match(relative)) return true
+        if (m.match(relative)) {
+          ignored = true
+          break
+        }
       }
     }
-    if (this.absoluteChildren.length) {
+    if (!ignored && this.absoluteChildren.length) {
       const fullpath = `${p.fullpath()}/`
       for (const m of this.absoluteChildren) {
-        if (m.match(fullpath)) return true
+        if (m.match(fullpath)) {
+          ignored = true
+          break
+        }
       }
     }
-    return false
+    if (!ignored || !this.#negations.length) return ignored
+    // A negated pattern can re-include a path below this directory,
+    // so its children are not ignored if a negation can match there.
+    const relative = p.relative() || '.'
+    const fullpath = p.fullpath()
+    for (const { m, absolute } of this.#negations) {
+      if (m.match(absolute ? fullpath : relative, true)) {
+        return false
+      }
+    }
+    return true
   }
 }

@@ -438,6 +438,9 @@ share the previously loaded cache.
   as the entry itself, append `'/**'` to the ignore pattern.
   Ignore patterns that start with `/` start at the same place as
   other patterns that start with `/` (see the `root` option).
+  A pattern starting with `!` is negated, and re-includes the
+  paths that it matches: the last pattern that matches a path
+  decides whether it is ignored.
 
   If an object is provided that has `ignored(path)` and/or
   `childrenIgnored(path)` methods, then these methods will be
@@ -459,8 +462,9 @@ share the previously loaded cache.
 > regardless of any other settings.
 
 - `follow` Follow symlinked directories when expanding `**`
-  patterns. This can result in a lot of duplicate references in
-  the presence of cyclic links, and make performance quite bad.
+  patterns. A directory whose real path is already being walked
+  higher up is not walked again, so cyclic links do not produce
+  duplicate references or hurt performance.
 
   By default, a `**` in a pattern will follow 1 symbolic link if
   it is not the first item in the pattern, or none if it is the

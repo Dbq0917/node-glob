@@ -90,8 +90,9 @@ export interface GlobOptions {
 
   /**
    * Follow symlinked directories when expanding `**`
-   * patterns. This can result in a lot of duplicate references in
-   * the presence of cyclic links, and make performance quite bad.
+   * patterns. A directory whose real path is already being walked
+   * higher up is not walked again, so cyclic links do not produce
+   * duplicate references or hurt performance.
    *
    * By default, a `**` in a pattern will follow 1 symbolic link if
    * it is not the first item in the pattern, or none if it is the
@@ -107,6 +108,10 @@ export interface GlobOptions {
    * pattern or array of glob patterns to exclude from matches. To ignore all
    * children within a directory, as well as the entry itself, append `'/**'`
    * to the ignore pattern.
+   *
+   * A pattern starting with `!` is negated, and re-includes the paths
+   * that it matches: the last pattern that matches a path decides
+   * whether it is ignored.
    *
    * **Note** `ignore` patterns are _always_ in `dot:true` mode, regardless of
    * any other settings.

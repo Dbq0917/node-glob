@@ -116,6 +116,23 @@ type Waiting<T> = {
   reject: (er: unknown) => void
 }
 
+// The real paths of the directories that led to a walk step, so that
+// `follow: true` does not walk a directory that one of its ancestors
+// in the walk already is. A symbolic link cycle would otherwise
+// expand without bound (until the system refuses it with ELOOP),
+// matching the same entries again at every level of the cycle.
+type WalkedChain = {
+  real: string
+  parent: WalkedChain | null
+} | null
+
+const chainHas = (chain: WalkedChain, real: string): boolean => {
+  for (let c = chain; c; c = c.parent) {
+    if (c.real === real) return true
+  }
+  return false
+}
+
 const DONE: IteratorReturnResult<undefined> = {
   value: undefined,
   done: true,
@@ -173,6 +190,9 @@ export class GlobWalker<O extends GlobWalkerOpts = GlobWalkerOpts> {
   #patterns: Pattern[][] = []
   #processors: Processor[] = []
   #matched: boolean[] = []
+  // #chains[i] is the WalkedChain of the directories above step i,
+  // only set when the walk follows symbolic links.
+  #chains: WalkedChain[] = []
   // #reads[i] is true if step i only reads its target, see
   // #onlyReads(). Then #processors[i] is the Processor of the step
   // that found the target.
@@ -450,12 +470,14 @@ export class GlobWalker<O extends GlobWalkerOpts = GlobWalkerOpts> {
     processor: Processor,
     matched: boolean,
     reads: boolean,
+    chain: WalkedChain,
   ) {
     this.#targets.push(target)
     this.#patterns.push(patterns)
     this.#processors.push(processor)
     this.#matched.push(matched)
     this.#reads.push(reads)
+    this.#chains.push(chain)
   }
 
   // add the matches that the processor found, other than `skip`
@@ -497,6 +519,7 @@ export class GlobWalker<O extends GlobWalkerOpts = GlobWalkerOpts> {
     patterns: Pattern[],
     processor: Processor,
     sync: boolean,
+    chain: WalkedChain,
   ) {
     const proc = processor.filterEntries(patterns, entries)
     const { matches, absolute, matched } = proc
@@ -518,7 +541,14 @@ export class GlobWalker<O extends GlobWalkerOpts = GlobWalkerOpts> {
         const p = subs[i] as Pattern[]
         const m = track && (matched[i] as boolean)
         const reads = this.#onlyReads(t, p, m, processor)
-        this.#push(t, p, reads ? processor : processor.child(), m, reads)
+        this.#push(
+          t,
+          p,
+          reads ? processor : processor.child(),
+          m,
+          reads,
+          chain,
+        )
       }
     }
   }
@@ -562,35 +592,78 @@ export class GlobWalker<O extends GlobWalkerOpts = GlobWalkerOpts> {
     const processor = this.#processors.pop() as Processor
     const matched = this.#matched.pop()
     const reads = this.#reads.pop()
+    const chain = this.#chains.pop() ?? null
     if (this.#childrenIgnored(target)) return true
     if (reads) {
-      this.#read(target, patterns, processor, sync)
+      this.#read(target, patterns, processor, sync, chain)
       return true
     }
     processor.processPatterns(target, patterns)
     this.#matchAll(processor, sync, matched ? target : undefined)
     const { targets, patterns: subs } = processor.subwalks
     for (let i = 0; i < targets.length; i++) {
-      this.#read(targets[i] as Path, subs[i] as Pattern[], processor, sync)
+      this.#read(
+        targets[i] as Path,
+        subs[i] as Pattern[],
+        processor,
+        sync,
+        chain,
+      )
     }
     return true
   }
 
-  // read a directory, and filter its entries
+  // read a directory, and filter its entries. When the walk follows
+  // symbolic links, a directory whose real path is in the chain of
+  // directories above it is a cycle, and is not read again.
   #read(
     t: Path,
     patterns: Pattern[],
     processor: Processor,
     sync: boolean,
+    chain: WalkedChain,
   ) {
     if (!this.#shouldRead(t)) return
     if (sync) {
-      this.#entries(t.readdirLazySync(), patterns, processor, true)
-    } else {
+      if (this.opts.follow) {
+        const rp = t.realpathCached() || t.realpathSync()
+        if (rp) {
+          const real = rp.fullpath()
+          if (chainHas(chain, real)) return
+          chain = { real, parent: chain }
+        }
+      }
+      this.#entries(t.readdirLazySync(), patterns, processor, true, chain)
+    } else if (!this.opts.follow) {
       this.#pending++
       t.readdirLazyCB(
-        entries => this.#onReaddir(entries, patterns, processor),
+        entries => this.#onReaddir(entries, patterns, processor, null),
         true,
+      )
+    } else {
+      this.#pending++
+      const cached = t.realpathCached()
+      const rp = cached ? Promise.resolve(cached) : t.realpath()
+      const read = () =>
+        t.readdirLazyCB(
+          entries => this.#onReaddir(entries, patterns, processor, chain),
+          true,
+        )
+      void rp.then(
+        r => {
+          if (r) {
+            const real = r.fullpath()
+            if (chainHas(chain, real)) {
+              this.#pending--
+              this.#pump()
+              return
+            }
+            chain = { real, parent: chain }
+          }
+          read()
+        },
+        // a failed realpath must not fail the walk
+        read,
       )
     }
   }
@@ -610,6 +683,7 @@ export class GlobWalker<O extends GlobWalkerOpts = GlobWalkerOpts> {
       new Processor(this.opts, new HasWalkedCache(this.patterns)),
       false,
       false,
+      null,
     )
   }
 
@@ -662,6 +736,7 @@ export class GlobWalker<O extends GlobWalkerOpts = GlobWalkerOpts> {
     this.#patterns = []
     this.#processors = []
     this.#matched = []
+    this.#chains = []
     this.#reads = []
     this.#onEnd?.()
     for (const w of this.#waiting.splice(0)) {
@@ -691,11 +766,12 @@ export class GlobWalker<O extends GlobWalkerOpts = GlobWalkerOpts> {
     entries: DirEntries,
     patterns: Pattern[],
     processor: Processor,
+    chain: WalkedChain,
   ) {
     this.#pending--
     if (this.#ended) return
     try {
-      this.#entries(entries, patterns, processor, false)
+      this.#entries(entries, patterns, processor, false, chain)
     } catch (er) {
       return this.#fail(er)
     }

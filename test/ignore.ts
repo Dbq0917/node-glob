@@ -350,6 +350,54 @@ const cases: Case[] = [
     j(['abcdef', 'abcfed', 'bc', 'c', 'cb', 'symlink', 'x', 'z']),
     'a',
   ],
+  // a `!` pattern re-includes what an earlier pattern ignored
+  ['b/**', ['b/c/**', '!b/c/d'], j(['b', 'b/c/d']), 'a'],
+  ['b/**', ['b/c/**', '!b/c/d', 'b/c/d'], j(['b']), 'a'],
+  [
+    'b/**',
+    ['b/c/**', `!${process.cwd()}/a/b/c/d`.split(sep).join('/')],
+    j(['b', 'b/c/d']),
+    'a',
+  ],
+  [
+    '*',
+    ['b*', '!bc'],
+    j(['abcdef', 'abcfed', 'bc', 'c', 'cb', 'symlink', 'x', 'z']),
+    'a',
+  ],
+  // a negation does not re-include below an ignored directory that
+  // it cannot match, so the children of that directory stay ignored
+  [
+    '**',
+    ['c/**', '!b/c/d'],
+    j([
+      '.',
+      'abcdef',
+      'abcdef/g',
+      'abcdef/g/h',
+      'abcfed',
+      'abcfed/g',
+      'abcfed/g/h',
+      'b',
+      'b/c',
+      'b/c/d',
+      'bc',
+      'bc/e',
+      'bc/e/f',
+      'cb',
+      'cb/e',
+      'cb/e/f',
+      'symlink',
+      'symlink/a',
+      'symlink/a/b',
+      'symlink/a/b/c',
+      'x',
+      'z',
+    ]),
+    'a',
+  ],
+  ['**', ['**', '!b/c/d'], j(['.', 'b/c/d']), 'a'],
+  ['**', ['{.,*}/**', '!b/c/d'], j(['.', 'b/c/d']), 'a'],
 ]
 
 for (const c of cases) {

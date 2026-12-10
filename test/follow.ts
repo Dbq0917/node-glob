@@ -1,6 +1,7 @@
 import { assert, test, testdir } from 'ubqtest'
 import './00-setup.js'
-import { symlinkSync } from 'fs'
+import { mkdirSync, symlinkSync, writeFileSync } from 'fs'
+import { join } from 'path'
 import { fileURLToPath } from 'url'
 import { Glob, glob } from '../dist/esm/index.js'
 
@@ -26,10 +27,59 @@ test('follow symlinks', { skip }, async () => {
     new Set(syncNoFollow),
     'sync and async noFollow should match',
   )
-  var long = 'a/symlink/a/b/c/a/b/c/a/b/c/a/b/c/a/b/c/a/b/c/a/b/c'
-  assert(follow.includes(long), 'follow should have long entry')
-  assert(syncFollow.includes(long), 'syncFollow should have long entry')
+  // a/symlink/a/b/c links back to a/symlink, so following it walks
+  // the cycle one time, and does not read the same directory again.
+  const expect = [
+    'a/symlink',
+    'a/symlink/a',
+    'a/symlink/a/b',
+    'a/symlink/a/b/c',
+  ]
+  assert.deepEqual(
+    new Set(follow),
+    new Set(expect),
+    'follow walks a symlink cycle one time',
+  )
+  assert.equal(
+    follow.length,
+    new Set(follow).size,
+    'follow has no duplicate entries',
+  )
 })
+
+test(
+  'follow contains cycles and keeps symlinked dirs',
+  { skip },
+  async () => {
+    const cwd = testdir({
+      keep: { 'target.js': 'x' },
+    })
+    // a deep tree that the walk can only reach through a symlink,
+    // hidden from the globstar itself behind a dot directory
+    let deep = join(cwd, '.hidden', 'tree')
+    for (let i = 0; i < 40; i++) deep = join(deep, 'a')
+    mkdirSync(deep, { recursive: true })
+    writeFileSync(join(deep, 'target.js'), 'x')
+    symlinkSync(join(cwd, '.hidden', 'tree'), join(cwd, 'pub'), 'dir')
+    // a symlink cycle back to the cwd
+    symlinkSync('.', join(cwd, 'spin'), 'dir')
+    const opt = { cwd, follow: true, posix: true } as const
+    const deepRel = 'pub/' + 'a/'.repeat(40) + 'target.js'
+    const expect = ['keep/target.js', deepRel]
+    const syncRes = glob.globSync('**/target.js', opt)
+    assert.deepEqual(
+      [...syncRes].sort(),
+      expect,
+      'cycle contained, symlinked dir walked',
+    )
+    const asyncRes = await glob.glob('**/target.js', opt)
+    assert.deepEqual([...asyncRes].sort(), expect, 'async matches sync')
+    // walking the same tree again gives the same results, every time
+    for (let i = 0; i < 100; i++) {
+      assert.deepEqual(glob.globSync('**/target.js', opt), syncRes)
+    }
+  },
+)
 
 test(
   'follow + nodir means no symlinks to dirs in results',
